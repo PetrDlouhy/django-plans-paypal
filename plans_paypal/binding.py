@@ -72,7 +72,8 @@ def subscription_payment_is_bound(ipn_obj, custom_data, user_plan):
 
     It may when it already paid for the member or armed their renewal
     (subscriptions from before signed buttons renew this way), when the
-    first order's own button sent it, or when the member has no renewal.
+    first order's own button sent it, or when the member has no renewal
+    (no token and no payment provider: some providers renew without a token).
     """
     recurring = getattr(user_plan, "recurring", None)
     subscr_id = ipn_obj.subscr_id
@@ -82,4 +83,4 @@ def subscription_payment_is_bound(ipn_obj, custom_data, user_plan):
         return True
     if _signed_for_its_order(custom_data):
         return True
-    return recurring is None or not recurring.token
+    return recurring is None or not (recurring.token or recurring.payment_provider)

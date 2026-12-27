@@ -1303,6 +1303,23 @@ class SubscriptionBindingTests(TestCase):
 
         self._assert_untouched(recurring)
 
+    def test_other_spellings_of_the_order_id_are_held(self):
+        recurring = self._arm("CARD-TOKEN")
+        signature = first_order_signature(self.order.pk)
+        for spelling in (
+            f" {self.order.pk}",
+            f"+{self.order.pk}",
+            float(self.order.pk),
+        ):
+            with self.subTest(spelling=spelling):
+                ipn = self._ipn(self.order, "I-OTHER", signature=signature)
+                ipn.custom = json.dumps({"first_order_id": spelling, "sig": signature})
+                ipn.save()
+
+                receive_ipn(ipn)
+
+                self._assert_untouched(recurring)
+
     def test_signature_of_another_order_is_held(self):
         recurring = self._arm("CARD-TOKEN")
 
@@ -1356,6 +1373,33 @@ class SubscriptionBindingTests(TestCase):
         self.assertEqual(RecurringUserPlan.objects.get().token, "I-NEW")
 
     def test_unsigned_first_payment_passes_without_a_renewal_to_lose(self):
+        new_order = self._order(Order.STATUS.NEW)
+
+        receive_ipn(self._ipn(new_order, "I-NEW"))
+
+        self.assertEqual(RecurringUserPlan.objects.get().token, "I-NEW")
+
+    def test_renewal_without_a_token_is_not_replaced(self):
+        recurring = baker.make(
+            "RecurringUserPlan",
+            user_plan=self.user_plan,
+            token=None,
+            payment_provider="credits",
+            renewal_triggered_by=RecurringUserPlan.RENEWAL_TRIGGERED_BY.TASK,
+        )
+        new_order = self._order(Order.STATUS.NEW)
+
+        receive_ipn(self._ipn(new_order, "I-NEW"))
+
+        recurring.refresh_from_db()
+        self.assertEqual(recurring.payment_provider, "credits")
+        self.assertIsNone(recurring.token)
+        self.assertFalse(PayPalPayment.objects.exists())
+
+    def test_unsigned_first_payment_passes_after_a_disarmed_renewal(self):
+        recurring = baker.make("RecurringUserPlan", user_plan=self.user_plan)
+        recurring.set_all_fields_default()
+        recurring.save()
         new_order = self._order(Order.STATUS.NEW)
 
         receive_ipn(self._ipn(new_order, "I-NEW"))
