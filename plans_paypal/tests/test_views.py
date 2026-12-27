@@ -1,3 +1,4 @@
+import json
 from unittest import mock
 
 from django.test import TestCase, override_settings
@@ -5,6 +6,7 @@ from django.urls import reverse
 from model_bakery import baker
 from plans.models import Order
 
+from plans_paypal.binding import first_order_signature, subscribe_custom
 from plans_paypal.views import (
     PlansPayPalEncryptedPaymentsForm,
     PlansPayPalPaymentsForm,
@@ -232,6 +234,34 @@ class PayPalPaymentViewTests(TestCase):
                     html=True,
                 )
 
+    def test_custom_carries_the_signature_of_its_order(self):
+        self.client.force_login(self.owner)
+        response = self.client.get(self.urls[0])
+
+        custom = json.loads(response.context["form"].initial["custom"])
+        self.assertEqual(
+            list(custom),
+            [
+                "user_plan_id",
+                "plan_id",
+                "pricing_id",
+                "first_order_id",
+                "sig",
+                "user_email",
+            ],
+        )
+        self.assertEqual(custom["sig"], first_order_signature(self.order.pk))
+
+    def test_long_email_is_left_out_not_the_signature(self):
+        self.owner.email = "m" * 120 + "@example.com"
+        self.owner.save()
+        self.client.force_login(self.owner)
+        response = self.client.get(self.urls[0])
+
+        custom = json.loads(response.context["form"].initial["custom"])
+        self.assertEqual(custom["sig"], first_order_signature(self.order.pk))
+        self.assertNotIn("user_email", custom)
+
     def test_anonymous_is_sent_to_login(self):
         for url in self.urls:
             with self.subTest(url=url):
@@ -248,3 +278,41 @@ class PayPalPaymentViewTests(TestCase):
             with self.subTest(url=url):
                 response = self.client.get(url)
                 self.assertEqual(response.status_code, 404)
+
+
+class SubscribeCustomTests(TestCase):
+    """PayPal keeps at most 255 characters of ``custom``."""
+
+    def _custom(self, email):
+        # Production-sized ids: 7-digit user plan, 6-digit order.
+        user = baker.prepare("User", email=email)
+        baker.prepare("UserPlan", pk=2537018, user=user)
+        order = baker.prepare(
+            Order,
+            pk=743607,
+            user=user,
+            plan=baker.prepare("Plan", pk=5),
+            pricing=baker.prepare("Pricing", pk=9),
+        )
+        return subscribe_custom(order)
+
+    def test_email_that_fits_is_kept(self):
+        email = "m" * 89 + "@example.com"
+        custom = self._custom(email)
+
+        self.assertEqual(len(custom), 255)
+        self.assertEqual(json.loads(custom)["user_email"], email)
+
+    def test_email_one_character_too_long_is_left_out(self):
+        custom = json.loads(self._custom("m" * 90 + "@example.com"))
+
+        self.assertEqual(
+            custom,
+            {
+                "user_plan_id": 2537018,
+                "plan_id": 5,
+                "pricing_id": 9,
+                "first_order_id": 743607,
+                "sig": first_order_signature(743607),
+            },
+        )

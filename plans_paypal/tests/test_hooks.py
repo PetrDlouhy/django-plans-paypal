@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from plans.base.models import AbstractRecurringUserPlan
 from plans.models import Invoice, Order, RecurringUserPlan
 from plans.taxation import TaxationPolicy
 
+from plans_paypal.binding import first_order_signature
 from plans_paypal.hooks import (
     create_new_order,
     get_custom_data,
@@ -668,7 +670,7 @@ class HooksTests(TestCase):
         A buyer whose cheap monthly subscription is armed could otherwise
         edit the yearly order's button to the monthly price: the new
         subscription's payment matched the old expectation and completed
-        the yearly order.
+        the yearly order. The yearly button is the buyer's own, so signed.
         """
         user = baker.make("User")
         user_plan = baker.make("UserPlan", user=user)
@@ -688,7 +690,12 @@ class HooksTests(TestCase):
             subscr_id="I-YEARLY",
             mc_gross=Decimal("10.00"),
             mc_currency="USD",
-            custom="{" f"'first_order_id': {yearly_order.id}," "}",
+            custom=json.dumps(
+                {
+                    "first_order_id": yearly_order.id,
+                    "sig": first_order_signature(yearly_order.id),
+                }
+            ),
         )
 
         with self.assertLogs("plans_paypal.hooks", "ERROR"):
@@ -1228,3 +1235,174 @@ class HooksTests(TestCase):
         self.assertEqual(paypal_payment, None)
         user_plan.refresh_from_db()
         self.assertFalse(hasattr(user_plan, "recurring"))
+
+
+@override_settings(PAYPAL_BUSSINESS_EMAIL="fake@email.com")
+class SubscriptionBindingTests(TestCase):
+    """A subscription payment may arm, renew or complete only its own order's member."""
+
+    def setUp(self):
+        self.user_plan = baker.make("UserPlan", user=baker.make("User"))
+        self.order = self._order(Order.STATUS.COMPLETED)
+
+    def _order(self, status):
+        return baker.make(
+            "Order",
+            user=self.user_plan.user,
+            status=status,
+            tax=None,
+            amount=100,
+            currency="USD",
+            pricing=baker.make("Pricing"),
+        )
+
+    def _arm(self, token):
+        return baker.make(
+            "RecurringUserPlan",
+            user_plan=self.user_plan,
+            token=token,
+            payment_provider="card",
+        )
+
+    def _ipn(self, order, subscr_id, signature=None, **fields):
+        custom = {"first_order_id": order.pk, "user_email": "member@example.com"}
+        if signature is not None:
+            custom["sig"] = signature
+        defaults = {
+            "txn_type": "subscr_payment",
+            "payment_status": ST_PP_COMPLETED,
+            "receiver_email": "fake@email.com",
+            "mc_gross": Decimal("100.00"),
+            "mc_currency": "USD",
+            "subscr_id": subscr_id,
+            "custom": json.dumps(custom),
+        }
+        defaults.update(fields)
+        return baker.make("PayPalIPN", **defaults)
+
+    def _assert_untouched(self, recurring):
+        recurring.refresh_from_db()
+        self.assertEqual(recurring.token, "CARD-TOKEN")
+        self.assertEqual(list(Order.objects.all()), [self.order])
+        self.assertFalse(PayPalPayment.objects.exists())
+
+    def test_unmatched_subscription_is_held(self):
+        recurring = self._arm("CARD-TOKEN")
+
+        with self.assertLogs("plans_paypal.hooks", "ERROR"):
+            self.assertIsNone(receive_ipn(self._ipn(self.order, "I-OTHER")))
+
+        self._assert_untouched(recurring)
+        receive_ipn(self._ipn(self.order, "I-OTHER", txn_type="subscr_cancel"))
+        self.assertTrue(RecurringUserPlan.objects.filter(pk=recurring.pk).exists())
+
+    def test_unmatched_pending_payment_is_held(self):
+        recurring = self._arm("CARD-TOKEN")
+
+        receive_ipn(self._ipn(self.order, "I-OTHER", payment_status=ST_PP_PENDING))
+
+        self._assert_untouched(recurring)
+
+    def test_signature_of_another_order_is_held(self):
+        recurring = self._arm("CARD-TOKEN")
+
+        receive_ipn(
+            self._ipn(
+                self.order,
+                "I-OTHER",
+                signature=first_order_signature(self.order.pk + 1),
+            )
+        )
+
+        self._assert_untouched(recurring)
+
+    def test_staff_can_release_a_held_payment(self):
+        self._arm("CARD-TOKEN")
+
+        receive_ipn(self._ipn(self.order, "I-OWN"), staff_reviewed=True)
+
+        self.assertEqual(RecurringUserPlan.objects.get().token, "I-OWN")
+
+    def test_renewal_of_the_armed_subscription_passes(self):
+        self._arm("I-RUNNING")
+
+        paypal_payment = receive_ipn(self._ipn(self.order, "I-RUNNING"))
+
+        self.assertEqual(paypal_payment.order.status, Order.STATUS.COMPLETED)
+
+    def test_renewal_of_a_subscription_that_paid_before_passes(self):
+        baker.make(
+            "PayPalPayment",
+            user_plan=self.user_plan,
+            order=self.order,
+            paypal_ipn=self._ipn(self.order, "I-OLD"),
+        )
+        self._arm("CARD-TOKEN")
+
+        receive_ipn(self._ipn(self.order, "I-OLD"))
+
+        self.assertEqual(RecurringUserPlan.objects.get().token, "I-OLD")
+
+    def test_signed_first_payment_replaces_another_renewal(self):
+        self._arm("CARD-TOKEN")
+        new_order = self._order(Order.STATUS.NEW)
+
+        receive_ipn(
+            self._ipn(new_order, "I-NEW", signature=first_order_signature(new_order.pk))
+        )
+
+        new_order.refresh_from_db()
+        self.assertEqual(new_order.status, Order.STATUS.COMPLETED)
+        self.assertEqual(RecurringUserPlan.objects.get().token, "I-NEW")
+
+    def test_unsigned_first_payment_passes_without_a_renewal_to_lose(self):
+        new_order = self._order(Order.STATUS.NEW)
+
+        receive_ipn(self._ipn(new_order, "I-NEW"))
+
+        self.assertEqual(RecurringUserPlan.objects.get().token, "I-NEW")
+
+    def test_pending_payment_alone_does_not_bind_its_subscription(self):
+        """A pending eCheck may be denied: the subscription never paid for the member."""
+        baker.make(
+            "PayPalPayment",
+            user_plan=self.user_plan,
+            order=self.order,
+            paypal_ipn=self._ipn(self.order, "I-OLD", payment_status=ST_PP_PENDING),
+        )
+        recurring = self._arm("CARD-TOKEN")
+
+        receive_ipn(self._ipn(self.order, "I-OLD"))
+
+        recurring.refresh_from_db()
+        self.assertEqual(recurring.token, "CARD-TOKEN")
+
+    def test_completion_of_a_recorded_pending_payment_passes(self):
+        """The eCheck clears for the same transaction; a denied one binds nothing."""
+        new_order = self._order(Order.STATUS.NEW)
+        receive_ipn(
+            self._ipn(
+                new_order, "I-ECHECK", txn_id="TXN-E", payment_status=ST_PP_PENDING
+            )
+        )
+        self._arm("CARD-TOKEN")
+
+        receive_ipn(self._ipn(new_order, "I-ECHECK", txn_id="TXN-E"))
+
+        new_order.refresh_from_db()
+        self.assertEqual(new_order.status, Order.STATUS.COMPLETED)
+        self.assertEqual(RecurringUserPlan.objects.get().token, "I-ECHECK")
+
+    def test_signature_under_a_previous_secret_key_passes(self):
+        self._arm("CARD-TOKEN")
+        new_order = self._order(Order.STATUS.NEW)
+        with self.settings(SECRET_KEY="old-key-" + "x" * 50):
+            signature = first_order_signature(new_order.pk)
+
+        with self.settings(
+            SECRET_KEY="new-key-" + "x" * 50,
+            SECRET_KEY_FALLBACKS=["old-key-" + "x" * 50],
+        ):
+            receive_ipn(self._ipn(new_order, "I-NEW", signature=signature))
+
+        self.assertEqual(RecurringUserPlan.objects.get().token, "I-NEW")

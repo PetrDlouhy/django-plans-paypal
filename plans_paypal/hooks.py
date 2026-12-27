@@ -11,6 +11,7 @@ from plans import utils as plans_utils
 from plans.base.models import AbstractBillingInfo, AbstractRecurringUserPlan
 from plans.models import Order
 
+from .binding import subscription_payment_is_bound
 from .currency import paypal_currency
 from .models import PayPalPayment
 
@@ -217,7 +218,9 @@ def _check_payment(ipn_obj, order, user_plan):
 
 
 @transaction.atomic
-def receive_ipn(sender, **kwargs):
+def receive_ipn(sender, staff_reviewed=False, **kwargs):
+    # ``staff_reviewed`` releases a subscription payment that is not bound
+    # to its first order (see binding.py); a signal never passes it.
     # Atomic, because the completed branch arms the plan renewal and
     # records the PayPalPayment BEFORE completing the order. Without a
     # transaction, a failure inside complete_order() left those earlier
@@ -269,7 +272,18 @@ def receive_ipn(sender, **kwargs):
                     },
                 )
         return None
-    elif ipn_obj.is_subscription_payment() and ipn_obj.payment_status == ST_PP_PENDING:
+    if not staff_reviewed and not subscription_payment_is_bound(
+        ipn_obj, custom_ipn_data, user_plan
+    ):
+        # Nothing is written. PayPal was paid, so the IPN stays for review.
+        logger.error(
+            "Subscription %s is not bound to order %s; payment held for review",
+            ipn_obj.subscr_id,
+            order.pk,
+            extra={"ipn_obj": ipn_obj},
+        )
+        return None
+    if ipn_obj.is_subscription_payment() and ipn_obj.payment_status == ST_PP_PENDING:
         # A pending subscription payment (typically an eCheck clearing) is
         # a payment in flight, not a failure. Dropping it made the attempt
         # invisible -- support would read the subscription as declined and
