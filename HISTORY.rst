@@ -3,7 +3,7 @@
 History
 -------
 
-1.8.1 (unreleased)
+1.9.0 (2026-12-28)
 ++++++++++++++++++
 
 **Upgrade note:** a subscribe button rendered before the upgrade and
