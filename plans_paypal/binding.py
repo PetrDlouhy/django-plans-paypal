@@ -43,7 +43,7 @@ def subscribe_custom(order):
 
 def _signed_for_its_order(custom_data):
     signature = custom_data.get("sig")
-    if not isinstance(signature, str):
+    if not isinstance(signature, str) or not signature.isascii():
         return False
     signer = _signer()
     try:
@@ -74,6 +74,7 @@ def subscription_payment_is_bound(ipn_obj, custom_data, user_plan):
     (subscriptions from before signed buttons renew this way), when the
     first order's own button sent it, or when the member has no renewal
     (no token and no payment provider: some providers renew without a token).
+    A subscription admitted by this last rule stays bound to the member.
     """
     recurring = getattr(user_plan, "recurring", None)
     subscr_id = ipn_obj.subscr_id

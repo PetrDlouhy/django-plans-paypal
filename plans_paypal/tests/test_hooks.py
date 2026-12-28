@@ -1450,3 +1450,47 @@ class SubscriptionBindingTests(TestCase):
             receive_ipn(self._ipn(new_order, "I-NEW", signature=signature))
 
         self.assertEqual(RecurringUserPlan.objects.get().token, "I-NEW")
+
+    def test_malformed_signature_is_held(self):
+        recurring = self._arm("CARD-TOKEN")
+
+        with self.assertLogs("plans_paypal.hooks", "ERROR"):
+            receive_ipn(self._ipn(self.order, "I-OTHER", signature="\ud800"))
+
+        self._assert_untouched(recurring)
+
+    def test_unsuccessful_unmatched_payment_is_not_held(self):
+        recurring = self._arm("CARD-TOKEN")
+        for payment_status in (
+            ST_PP_REFUNDED,
+            ST_PP_REVERSED,
+            ST_PP_DENIED,
+            ST_PP_FAILED,
+        ):
+            with self.subTest(payment_status=payment_status):
+                ipn = self._ipn(self.order, "I-OTHER", payment_status=payment_status)
+
+                with self.assertLogs("plans_paypal.hooks", "ERROR") as logs:
+                    receive_ipn(ipn)
+
+                self.assertEqual(
+                    [record.getMessage() for record in logs.records],
+                    ["IPN with unknown status"],
+                )
+                self._assert_untouched(recurring)
+
+    def test_released_payment_of_a_cancelled_subscription_keeps_the_renewal(self):
+        recurring = self._arm("CARD-TOKEN")
+        new_order = self._order(Order.STATUS.NEW)
+        payment = self._ipn(new_order, "I-NEW")
+        with self.assertLogs("plans_paypal.hooks", "ERROR"):
+            receive_ipn(payment)
+            receive_ipn(self._ipn(new_order, "I-NEW", txn_type="subscr_cancel"))
+
+        paypal_payment = receive_ipn(payment, staff_reviewed=True)
+
+        recurring.refresh_from_db()
+        self.assertEqual(recurring.token, "CARD-TOKEN")
+        self.assertEqual(paypal_payment.order, new_order)
+        new_order.refresh_from_db()
+        self.assertEqual(new_order.status, Order.STATUS.COMPLETED)
