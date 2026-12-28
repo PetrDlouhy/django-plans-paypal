@@ -3,6 +3,27 @@
 History
 -------
 
+1.8.1 (unreleased)
+++++++++++++++++++
+
+**Upgrade note:** a subscribe button rendered before the upgrade and
+paid after it, by a member who already has a different renewal, is
+held for review once. ``receive_ipn(ipn, staff_reviewed=True)``
+processes it.
+
+* a ``subscr_payment`` is now checked against the member of its first
+  order before it changes their renewal. The subscribe button carries a
+  ``sig`` of its first order (``django.core.signing``, honouring
+  ``SECRET_KEY_FALLBACKS``). A payment that does not match is not
+  processed and is logged as an error for review. A subscription
+  admitted because the member had no renewal stays bound to the member
+* a denied, failed, refunded or reversed ``subscr_payment`` is logged as
+  an unknown status, as before, and not as held for review
+* a ``subscr_payment`` of a subscription that PayPal already reported as
+  cancelled completes its order but does not arm the renewal
+* the button's ``custom`` leaves out ``user_email`` when it would not
+  fit PayPal's 255 characters
+
 1.8.0 (2026-10-29)
 ++++++++++++++++++
 

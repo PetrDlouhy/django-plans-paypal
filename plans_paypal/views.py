@@ -1,4 +1,3 @@
-import json
 import logging
 
 from django.conf import settings
@@ -10,6 +9,7 @@ from django.views.generic import View
 from paypal.standard.forms import PayPalEncryptedPaymentsForm, PayPalPaymentsForm
 from plans.models import Order
 
+from .binding import subscribe_custom
 from .currency import paypal_amount, paypal_currency
 
 logger = logging.getLogger(__name__)
@@ -82,18 +82,8 @@ def view_that_asks_for_money(request, order_id, sandbox=False):
             reverse("paypal-payment-failure", kwargs={"order_id": order_id}),
         ),
         "item_number": order.pk,
-        "custom": json.dumps(
-            {
-                "user_plan_id": order.user.userplan.pk,
-                "plan_id": order.plan.pk,
-                "pricing_id": order.pricing.pk,
-                "first_order_id": order.pk,
-                "user_email": order.user.email,
-            },
-        ),
+        "custom": subscribe_custom(order),
     }
-
-    paypal_dict["custom"] = paypal_dict["custom"][:255]
 
     # Create the instance.
     form_kwargs = {}

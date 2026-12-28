@@ -5,12 +5,14 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.db import transaction
+from paypal.standard.ipn.models import PayPalIPN
 from paypal.standard.ipn.signals import valid_ipn_received
 from paypal.standard.models import ST_PP_COMPLETED, ST_PP_PENDING
 from plans import utils as plans_utils
 from plans.base.models import AbstractBillingInfo, AbstractRecurringUserPlan
 from plans.models import Order
 
+from .binding import subscription_payment_is_bound
 from .currency import paypal_currency
 from .models import PayPalPayment
 
@@ -216,8 +218,21 @@ def _check_payment(ipn_obj, order, user_plan):
         raise Exception("Received currency doesn't match")
 
 
+def _subscription_cancelled(ipn_obj):
+    """PayPal confirmed a cancel of the IPN's subscription.
+
+    A payment that arrives after it (released from review, or delivered
+    late) is credited, but the subscription will not pay again.
+    """
+    return PayPalIPN.objects.filter(
+        txn_type="subscr_cancel", subscr_id=ipn_obj.subscr_id, flag=False
+    ).exists()
+
+
 @transaction.atomic
-def receive_ipn(sender, **kwargs):
+def receive_ipn(sender, staff_reviewed=False, **kwargs):
+    # ``staff_reviewed`` releases a subscription payment that is not bound
+    # to its first order (see binding.py); a signal never passes it.
     # Atomic, because the completed branch arms the plan renewal and
     # records the PayPalPayment BEFORE completing the order. Without a
     # transaction, a failure inside complete_order() left those earlier
@@ -269,7 +284,27 @@ def receive_ipn(sender, **kwargs):
                     },
                 )
         return None
-    elif ipn_obj.is_subscription_payment() and ipn_obj.payment_status == ST_PP_PENDING:
+    if ipn_obj.payment_status not in (ST_PP_PENDING, ST_PP_COMPLETED):
+        logger.error(
+            "IPN with unknown status",
+            extra={
+                "ipn_obj": ipn_obj,
+                "ipn_status": ipn_obj.payment_status,
+            },
+        )
+        return None
+    if not staff_reviewed and not subscription_payment_is_bound(
+        ipn_obj, custom_ipn_data, user_plan
+    ):
+        # Nothing is written. PayPal was paid, so the IPN stays for review.
+        logger.error(
+            "Subscription %s is not bound to order %s; payment held for review",
+            ipn_obj.subscr_id,
+            order.pk,
+            extra={"ipn_obj": ipn_obj},
+        )
+        return None
+    if ipn_obj.payment_status == ST_PP_PENDING:
         # A pending subscription payment (typically an eCheck clearing) is
         # a payment in flight, not a failure. Dropping it made the attempt
         # invisible -- support would read the subscription as declined and
@@ -285,13 +320,11 @@ def receive_ipn(sender, **kwargs):
         return PayPalPayment.objects.create(
             paypal_ipn=ipn_obj, user_plan=user_plan, order=order
         )
-    elif (
-        ipn_obj.is_subscription_payment() and ipn_obj.payment_status == ST_PP_COMPLETED
-    ):
-        _check_payment(ipn_obj, order, user_plan)
-        # Undertake some action depending upon `ipn_obj`.
-        if order.status != Order.STATUS.NEW:
-            order = create_new_order(order, user_plan, ipn_obj)
+    _check_payment(ipn_obj, order, user_plan)
+    # Undertake some action depending upon `ipn_obj`.
+    if order.status != Order.STATUS.NEW:
+        order = create_new_order(order, user_plan, ipn_obj)
+    if not _subscription_cancelled(ipn_obj):
         user_plan.set_plan_renewal(
             order,
             token=ipn_obj.subscr_id,
@@ -300,18 +333,11 @@ def receive_ipn(sender, **kwargs):
             renewal_triggered_by=AbstractRecurringUserPlan.RENEWAL_TRIGGERED_BY.OTHER,
             token_verified=True,
         )
-        paypal_payment = PayPalPayment.objects.create(
-            paypal_ipn=ipn_obj, user_plan=user_plan, order=order
-        )  # use the new order
-        order.complete_order()
-        return paypal_payment
-    logger.error(
-        "IPN with unknown status",
-        extra={
-            "ipn_obj": ipn_obj,
-            "ipn_status": ipn_obj.payment_status,
-        },
-    )
+    paypal_payment = PayPalPayment.objects.create(
+        paypal_ipn=ipn_obj, user_plan=user_plan, order=order
+    )  # use the new order
+    order.complete_order()
+    return paypal_payment
 
 
 valid_ipn_received.connect(receive_ipn)
